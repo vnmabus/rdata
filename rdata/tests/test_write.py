@@ -13,6 +13,8 @@ import pytest
 
 import rdata
 from rdata.conversion import ConverterFromPythonToR, convert_python_to_r_object
+from rdata.conversion.to_r import convert_pd_array_to_np_array
+from rdata.missing import R_FLOAT_NA, is_na, mask_na_values
 from rdata.parser._parser import (
     FileTypes,
     RdataFormats,
@@ -385,3 +387,174 @@ def test_write_file(
                 compression=compression,
             )
             assert py_data == read(fpath)
+
+
+@pytest.mark.parametrize("pd_dtype", [pd.Float64Dtype(), pd.Float32Dtype()])
+def test_convert_pd_floating_array_masking(
+    pd_dtype: pd.Float64Dtype | pd.Float32Dtype,
+) -> None:
+    """Test masking behavior for pandas FloatingArray conversion."""
+    series_no_na = pd.Series([1.5, 2.5, 3.5], dtype=pd_dtype)
+    converted_no_na = convert_pd_array_to_np_array(series_no_na.array)
+    assert not isinstance(converted_no_na, np.ma.MaskedArray)
+    assert converted_no_na.dtype == np.float64
+    np.testing.assert_array_equal(converted_no_na, [1.5, 2.5, 3.5])
+
+    series_with_na = pd.Series([1.5, pd.NA, 3.5], dtype=pd_dtype)
+    converted_na = convert_pd_array_to_np_array(series_with_na.array)
+    assert isinstance(converted_na, np.ma.MaskedArray)
+    assert converted_na.dtype == np.float64
+    np.testing.assert_array_equal(converted_na.mask, [False, True, False])
+    assert bool(is_na(converted_na.data[1]))
+    assert bool(is_na(converted_na.fill_value))
+
+
+@pytest.mark.parametrize("file_format", valid_formats)
+def test_floating_array_na_vs_nan_roundtrip(file_format: FileFormat) -> None:
+    """Test distinguishing R NA from NaN in pandas FloatingArray roundtrip."""
+    expected = np.array([1.5, R_FLOAT_NA, np.nan, -2.5], dtype=np.float64)
+    floating = pd.arrays.FloatingArray(
+        np.array([1.5, 0.0, np.nan, -2.5], dtype=np.float64),
+        mask=np.array([False, True, False, False]),
+    )
+    converted = convert_pd_array_to_np_array(floating)
+    assert isinstance(converted, np.ma.MaskedArray)
+    np.testing.assert_array_equal(
+        converted.mask,
+        [False, True, False, False],
+    )
+    assert bool(is_na(converted.data[1]))
+    assert np.isnan(converted.data[2])
+    assert not bool(is_na(converted.data[2]))
+
+    df = pd.DataFrame({"val": pd.Series(floating, index=range(1, 5))})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fpath = Path(tmpdir) / "na_nan.rds"
+        rdata.write_rds(fpath, df, file_format=file_format, compression=None)
+        if file_format == "ascii":
+            ascii_lines = fpath.read_text(encoding="ascii").splitlines()
+            assert "NA" in ascii_lines
+            assert "NaN" in ascii_lines
+
+        loaded = rdata.read_rds(fpath)
+        assert isinstance(loaded, pd.DataFrame)
+        col = loaded["val"].to_numpy()
+        np.testing.assert_array_equal(col[[0, 3]], expected[[0, 3]])
+        np.testing.assert_array_equal(
+            is_na(col),
+            [False, True, False, False],
+        )
+        np.testing.assert_array_equal(
+            np.isnan(col),
+            [False, True, True, False],
+        )
+
+
+@pytest.mark.parametrize("file_format", valid_formats)
+def test_unparse_masked_and_float32_arrays(file_format: FileFormat) -> None:
+    """Test unparsing masked float arrays, unmasked MaskedArrays, float32."""
+    # Masked float64 with non-NA underlying data and an explicit NaN
+    masked_f64 = np.ma.array(
+        data=[1.25, 99.0, np.nan],
+        mask=[False, True, False],
+    )
+    # Masked float32 must promote to float64 before inserting R_FLOAT_NA
+    masked_f32 = np.ma.array(
+        data=np.array([2.5, -99.0], dtype=np.float32),
+        mask=[False, True],
+    )
+    # Output of mask_na_values with custom fill_value
+    masked_custom = mask_na_values(
+        np.array([1.0, R_FLOAT_NA, np.nan], dtype=np.float64),
+        fill_value=42.0,
+    )
+    # Unmasked MaskedArrays (mask=False) and plain float32
+    unmasked_f64 = np.ma.array(
+        data=[3.0, 4.0],
+        mask=False,
+    )
+    unmasked_i32 = np.ma.array(
+        data=np.array([5, 6], dtype=np.int32),
+        mask=False,
+    )
+    masked_i8 = np.ma.array(
+        data=np.array([7, 8], dtype=np.int8),
+        mask=[False, True],
+    )
+    plain_f32 = np.array([0.5, 1.5], dtype=np.float32)
+    # 2D masked float array
+    masked_2d = np.ma.array(
+        data=[[1.0, 2.0], [3.0, 4.0]],
+        mask=[[False, True], [False, False]],
+    )
+
+    payload = {
+        "masked_f64": masked_f64,
+        "masked_f32": masked_f32,
+        "masked_custom": masked_custom,
+        "unmasked_f64": unmasked_f64,
+        "unmasked_i32": unmasked_i32,
+        "masked_i8": masked_i8,
+        "plain_f32": plain_f32,
+        "masked_2d": masked_2d,
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fpath = Path(tmpdir) / "masked.rds"
+        rdata.write_rds(
+            fpath,
+            payload,
+            file_format=file_format,
+            compression=None,
+        )
+        loaded = rdata.read_rds(fpath)
+        assert isinstance(loaded, dict)
+
+        np.testing.assert_array_equal(
+            is_na(loaded["masked_f64"]),
+            [False, True, False],
+        )
+        np.testing.assert_array_equal(
+            loaded["masked_f64"][:1],
+            masked_f64.data[:1],
+        )
+        assert np.isnan(loaded["masked_f64"][2])
+
+        np.testing.assert_array_equal(
+            is_na(loaded["masked_f32"]),
+            [False, True],
+        )
+        np.testing.assert_array_equal(
+            loaded["masked_f32"][:1],
+            masked_f32.data[:1].astype(np.float64),
+        )
+
+        np.testing.assert_array_equal(
+            is_na(loaded["masked_custom"]),
+            [False, True, False],
+        )
+        assert np.isnan(loaded["masked_custom"][2])
+
+        np.testing.assert_array_equal(loaded["unmasked_f64"], [3.0, 4.0])
+        np.testing.assert_array_equal(loaded["unmasked_i32"], [5, 6])
+        np.testing.assert_array_equal(
+            is_na(loaded["masked_i8"]),
+            [False, True],
+        )
+        np.testing.assert_array_equal(
+            loaded["masked_i8"][:1],
+            masked_i8.data[:1].astype(np.int32),
+        )
+        np.testing.assert_array_equal(loaded["plain_f32"], [0.5, 1.5])
+
+        assert loaded["masked_2d"].shape == (2, 2)
+        np.testing.assert_array_equal(
+            is_na(loaded["masked_2d"]),
+            [[False, True], [False, False]],
+        )
+
+
+def test_convert_unsupported_pd_array_raises() -> None:
+    """Test unsupported pandas ExtensionArray raises NotImplementedError."""
+    arr = pd.date_range("2025-01-01", periods=2).array
+    with pytest.raises(NotImplementedError, match="pandas array"):
+        convert_pd_array_to_np_array(arr)

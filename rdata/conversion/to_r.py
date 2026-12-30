@@ -245,17 +245,22 @@ def convert_pd_array_to_np_array(
     if isinstance(pd_array, (
         pd.arrays.BooleanArray,
         pd.arrays.IntegerArray,
+        pd.arrays.FloatingArray,
     )):
         dtype: type[Any]
-        fill_value: bool | np.int32
+        fill_value: bool | np.int32 | np.float64
         if isinstance(pd_array, pd.arrays.BooleanArray):
             dtype = np.bool_
             fill_value = True
         elif isinstance(pd_array, pd.arrays.IntegerArray):
             dtype = np.int32
             fill_value = R_INT_NA
+        else:
+            dtype = np.float64
+            fill_value = R_FLOAT_NA
 
         mask = pd_array.isna()  # type: ignore [no-untyped-call]
+        array: npt.NDArray[Any]
         if np.any(mask):
             data = pd_array.to_numpy(
                 dtype=dtype,
@@ -267,18 +272,11 @@ def convert_pd_array_to_np_array(
                 mask=mask,
                 fill_value=fill_value,
             )
+        elif isinstance(pd_array, pd.arrays.FloatingArray):
+            array = pd_array.to_numpy(dtype=dtype)
         else:
             array = pd_array.to_numpy()
         assert array.dtype == dtype
-        assert isinstance(array, np.ndarray)  # for mypy
-        return array
-
-    if isinstance(pd_array, (
-        pd.arrays.FloatingArray,  # type: ignore [attr-defined]
-    )):
-        # Note that this possibly maps all NaNs (not only R_FLOAT_NA)
-        # to the same `na_value` depending on how the array was built:
-        array = pd_array.to_numpy(dtype=np.float64, na_value=R_FLOAT_NA)
         assert isinstance(array, np.ndarray)  # for mypy
         return array
 
@@ -289,7 +287,7 @@ def convert_pd_array_to_np_array(
         assert isinstance(array, np.ndarray)  # for mypy
         return array
 
-    msg = f"pandas array {type(array)} not implemented"
+    msg = f"pandas array {type(pd_array)} not implemented"
     raise NotImplementedError(msg)
 
 

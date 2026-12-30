@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Protocol, Self
 
 import numpy as np
 
-from rdata.missing import R_INT_NA
+from rdata.missing import R_FLOAT_NA, R_INT_NA
 from rdata.parser import (
     RData,
     RExtraInfo,
@@ -89,6 +89,31 @@ class Unparser(abc.ABC):
         self.unparse_int(array.size)
         self._unparse_array_values(array)
 
+    @staticmethod
+    def _unmask_array(
+        array: npt.NDArray[Any],
+        na_value: np.int32 | np.float64,
+        *,
+        dtype: type[np.float64] | None = None,
+    ) -> npt.NDArray[Any]:
+        """Unwrap a masked array, replacing masked entries with an R NA."""
+        if np.ma.is_masked(array):
+            mask = np.ma.getmask(array)
+            data: npt.NDArray[Any] = np.ma.getdata(array)
+            target_dtype = (
+                dtype
+                if dtype is not None
+                else np.result_type(data.dtype, na_value)
+            )
+            data = data.astype(target_dtype, copy=True)
+            data[mask] = na_value
+            return data
+        if isinstance(array, np.ma.MaskedArray):
+            array = np.ma.getdata(array)
+        if dtype is not None and array.dtype != dtype:
+            return array.astype(dtype)
+        return array
+
     def _unparse_array_values(self, array: npt.NDArray[Any]) -> None:
         """Unparse the values of an array."""
         # Convert boolean to int
@@ -97,17 +122,17 @@ class Unparser(abc.ABC):
 
         # Flatten masked values and convert int arrays to int32
         if np.issubdtype(array.dtype, np.integer):
-            if np.ma.is_masked(array):  # type: ignore [no-untyped-call]
-                mask = np.ma.getmask(array)  # type: ignore [no-untyped-call]
-                array = np.ma.getdata(array).copy()  # type: ignore [no-untyped-call]
-                array[mask] = R_INT_NA
-
+            array = self._unmask_array(array, R_INT_NA)
             if array.dtype != np.int32:
                 info = np.iinfo(np.int32)
                 if np.any(array > info.max) or np.any(array < info.min):
                     msg = "Integer array not castable to int32"
                     raise ValueError(msg)
                 array = array.astype(np.int32)
+
+        # Flatten masked values and convert float arrays to float64
+        elif np.issubdtype(array.dtype, np.floating):
+            array = self._unmask_array(array, R_FLOAT_NA, dtype=np.float64)
 
         assert array.dtype in (np.int32, np.float64, np.complex128)
         self._unparse_array_values_raw(array)
